@@ -31,13 +31,13 @@ The driver successfully bypassed EasyAntiCheat hardware ban detection, allowing 
 
 ## Screenshots
 
-### Loader UI — Spoof active, all values replaced
+### Loader UI — Spoof active, all hardware IDs replaced
 
-![Loader UI showing spoofed hardware values](assets/loader_ui.png)
+![Loader UI showing spoofed hardware values](assets/loader_ui.svg)
 
-### Gameplay — 30+ minutes without re-ban after hardware ban
+### Kernel architecture — hookless filter device stack
 
-![Gameplay screenshot after spoof](assets/gameplay.png)
+![Architecture diagram — kernel driver flow](assets/architecture.svg)
 
 ---
 
