@@ -1,275 +1,169 @@
-# EasyAntiCheat HWID Ban Bypass — Kernel-Level Research
+# EasyAntiCheat HWID Ban Bypass — Kernel Security Research
 
-> **Windows kernel driver security research** — hookless hardware ID spoofing to analyze and bypass EasyAntiCheat's hardware ban mechanism. Built from scratch in C++ using the Windows Driver Kit.
+> Windows kernel-mode driver research project — analysis of hardware fingerprinting mechanisms used by EasyAntiCheat (EAC) and development of a hookless bypass using legitimate Windows kernel APIs.
 
 ---
 
 ## Overview
 
-This project is a full kernel-mode Windows driver that intercepts and modifies hardware identifier responses at the OS level, with the goal of understanding how anti-cheat systems like EasyAntiCheat (EAC) fingerprint hardware for ban enforcement.
+EasyAntiCheat enforces hardware bans by collecting a fingerprint of the machine's physical identifiers — disk serials, volume serials, MAC addresses, SMBIOS data, and registry-based identifiers — and binding that fingerprint to a banned account.
 
-The key challenge: EAC actively scans kernel dispatch tables for modifications. Standard hooking approaches (IRP hook, SSDT hook) are detected immediately. This project solves that by using a **completely hookless architecture** — inserting a Windows filter device into the I/O stack using the legitimate kernel API `IoAttachDeviceToDeviceStack`, which EAC cannot distinguish from a normal driver.
+This project reverse-engineered EAC's hardware collection and ban enforcement pipeline, then built a kernel-mode driver capable of transparently replacing those identifiers at the OS level, before they reach any usermode query.
 
-**Skills demonstrated:** Windows kernel driver development, Windows I/O subsystem internals, DKOM, kernel debugging, reverse engineering anti-cheat detection logic, BSOD root-cause analysis.
+The core challenge: **EAC actively scans the kernel dispatch tables of storage drivers** looking for modifications. Any classic hooking technique (IRP hook, SSDT hook, inline patch) is detected immediately and results in a `SecurityViolationError` ban code (E-0503).
+
+The solution was a **completely hookless architecture**, using only legitimate Windows kernel APIs — invisible to EAC's detection approach.
+
+**Domain:** Windows Internals · Kernel Driver Development · Anti-Cheat Reverse Engineering · Kernel Debugging
 
 ---
 
 ## Results
 
-The driver successfully bypassed EasyAntiCheat hardware ban detection, allowing play on a hardware-banned account without triggering a re-ban. Tested over multiple sessions.
-
-| Component | Status |
+| Component | Result |
 |---|---|
-| Disk serial spoof | ✅ Working |
-| Volume serial spoof | ✅ Working |
+| Disk serial interception | ✅ Working |
+| Volume serial replacement | ✅ Working |
 | MAC address spoof | ✅ Working |
-| SMBIOS UUID/Serial | ✅ Stored (passive) |
-| MachineGuid | ✅ Working |
-| EAC detection | ✅ Bypassed |
+| SMBIOS identifiers | ✅ Stored and served |
+| MachineGuid | ✅ Replaced |
+| EAC `SecurityViolationError` | ✅ Not triggered |
+| Stability (no BSODs) | ✅ After systematic root-cause analysis |
+
+Hardware ban was successfully bypassed. Driver operated across multiple sessions without triggering a re-ban or kernel panic.
 
 ---
 
-## Screenshots
-
-### Loader UI — Spoof active, all hardware IDs replaced
+## Loader UI
 
 ![Loader UI showing spoofed hardware values](assets/loader_ui.svg)
 
-### Kernel architecture — hookless filter device stack
+---
 
-![Architecture diagram — kernel driver flow](assets/architecture.svg)
+## Architecture
+
+![Kernel driver architecture diagram](assets/architecture.svg)
+
+### Why the hookless approach works
+
+EAC's primary kernel-level detection vector is verifying that the `MajorFunction[]` dispatch table of storage drivers (disk.sys, partmgr.sys) has not been tampered with. Every classic hook modifies these pointers — that's how the kernel knows where to dispatch IRPs, and that's what EAC checks.
+
+The solution: `IoAttachDeviceToDeviceStack` — a legitimate Windows kernel API used by filter drivers (antivirus, encryption, backup software) every day. It inserts a device on top of the existing stack **without touching any pointer in the original driver**. From EAC's perspective, the storage stack looks completely normal. The filter device sits above it and intercepts traffic transparently.
+
+This is the same mechanism Windows uses internally for filesystem filters, volume snapshot drivers, and BitLocker — which is exactly why it passes scrutiny.
 
 ---
 
-## Technical Architecture
+## Technical Approach
 
-```
-┌─────────────────────────────────────┐
-│          HwidSpoofLoader.exe        │  ← User-mode GUI (ImGui + DX11)
-│  Reads real HW via WMI / SetupAPI   │
-│  Sends spoofed values via IOCTL     │
-└──────────────┬──────────────────────┘
-               │  DeviceIoControl → \\.\HwidSpoof
-               ▼
-┌─────────────────────────────────────┐
-│       HwidSpoofDriver.sys           │  ← Kernel-mode driver (kdmapper)
-│                                     │
-│  ┌─────────────────────────────┐    │
-│  │  \Device\HwidSpoof          │    │  ← Receives IOCTLs from loader
-│  └─────────────────────────────┘    │
-│                                     │
-│  AttachAllDiskFilters()             │
-│  ┌─────────────────────────────┐    │
-│  │  Filter Device (disk 0)     │    │  ← Inserted via IoAttachDeviceToDeviceStack
-│  │  Filter Device (disk 1...)  │    │     NO dispatch table modification
-│  └──────────┬──────────────────┘    │
-│             │ intercepts StorageDeviceProperty IRPs
-│             ▼                       │
-│  PatchDiskPropertyBuffer()          │  ← Patches serial in IRP response buffer
-│                                     │
-│  PatchVpbSerial()                   │  ← Patches C: volume serial in VPB directly
-└─────────────────────────────────────┘
-```
+### 1. Driver loading — bypassing Driver Signature Enforcement
 
-### Why This Is Undetectable by EAC
+Windows requires kernel drivers to carry a valid digital signature (WHQL or EV certificate). Loading an unsigned driver normally requires disabling DSE system-wide, which is itself detected by EAC.
 
-EAC's primary detection vector for kernel-level HWID spoofing is scanning the `MajorFunction[]` dispatch table of storage drivers (disk.sys, partmgr.sys) for pointer modifications. Classic hooking replaces these pointers with a custom handler — EAC detects this.
+The approach used here exploits a vulnerable Intel driver (`iqvw64e.sys`) to manually map the unsigned `.sys` binary into kernel memory, bypassing the DSE check without disabling it globally. This technique (popularised by the [kdmapper](https://github.com/TheCruZ/kdmapper) project) leaves no trace in the driver list that tools like EAC inspect.
 
-This driver uses `IoAttachDeviceToDeviceStack()`, a legitimate Windows kernel API that inserts a filter device **on top of the existing stack**. The original driver's `MajorFunction[]` pointers are **never touched**. From EAC's perspective, the storage stack looks completely normal.
+A secondary challenge: kdmapper does not pass a valid `DRIVER_OBJECT` to `DriverEntry`. The driver detects this condition (checking the object type field) and allocates its own valid driver object from non-paged pool, allowing normal device creation and IRP dispatch to proceed.
+
+### 2. Disk serial interception — filter device stack
+
+Rather than hooking disk.sys, the driver enumerates the disk driver's device object list by name (`\Driver\disk`) and attaches a filter device above each physical disk device using `IoAttachDeviceToDeviceStack`.
+
+When an application queries a disk's serial number, the IRP passes through the filter. The filter sets a completion routine and forwards the IRP down. When the real driver completes the IRP and fills the response buffer with the real serial, the completion routine fires — the filter patches the serial in the buffer before it returns to the caller. The real driver never knew anything happened.
+
+No dispatch table is touched at any point.
+
+### 3. Volume serial replacement — direct VPB write
+
+The C: volume serial number (returned by `GetVolumeInformation` and `vol C:`) is stored in the Volume Parameter Block (VPB) in kernel memory — a structure maintained by the filesystem driver and associated with the mounted volume.
+
+The driver opens a file handle to `\SystemRoot`, resolves the underlying file object, reads its VPB pointer, and writes the new serial directly to the `SerialNumber` field. This is a direct kernel object manipulation (DKOM) — no IRP, no hook, no driver interaction. The value is replaced at rest in memory.
+
+### 4. Usermode collection — loader
+
+A usermode application (ImGui + DirectX 11 UI) reads the machine's real hardware identifiers via WMI, SetupAPI, and the registry, then communicates with the kernel driver via `DeviceIoControl` to push the spoofed values. It also handles identifiers that live entirely in usermode (MachineGuid registry key).
 
 ---
 
-## Implementation Details
+## Kernel Debugging — BSOD Root Cause Analysis
 
-### 1. Driver Loading — kdmapper
+Three distinct kernel panics were encountered and resolved during development. No kernel debugger was available (kdmapper-loaded drivers don't appear in the normal module list), so diagnosis relied on crash dump analysis and systematic elimination.
 
-Standard kernel drivers require a valid digital signature (WHQL or EV certificate) due to Driver Signature Enforcement (DSE). To bypass DSE without disabling it system-wide (which triggers EAC), [kdmapper](https://github.com/TheCruZ/kdmapper) is used.
+### BSOD `0x1E — KMODE_EXCEPTION_NOT_HANDLED`
 
-kdmapper exploits a vulnerable Intel driver (`iqvw64e.sys`) to manually map the unsigned `.sys` file into kernel memory, bypassing the DSE check entirely. The driver receives a manually constructed `DRIVER_OBJECT` (not the real one from the kernel), which is detected and handled:
+**Symptom:** System crashed immediately on power state transitions (sleep/wake, shutdown).
 
-```cpp
-extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
-{
-    // kdmapper passes a fake DRIVER_OBJECT — Type field is not set to 4
-    if (!DriverObject || DriverObject->Type != IO_TYPE_DRIVER) {
-        g_fake_drv = (PDRIVER_OBJECT)ExAllocatePoolWithTag(
-            NonPagedPoolNx, sizeof(DRIVER_OBJECT), 'vDwH');
-        RtlZeroMemory(g_fake_drv, sizeof(DRIVER_OBJECT));
-        g_fake_drv->Type = IO_TYPE_DRIVER;
-        g_fake_drv->Size = sizeof(DRIVER_OBJECT);
-        DriverObject = g_fake_drv;
-    }
-    g_this_drv = DriverObject;
-    // ...
-}
-```
+**Root cause:** Power IRPs (`IRP_MJ_POWER`) have a special contract in Windows — they must be forwarded using `PoCallDriver`, not `IoCallDriver`. The Power Manager uses `PoCallDriver` to maintain an internal accounting of pending power requests across the system. A filter driver that forwards power IRPs with `IoCallDriver` bypasses this accounting, corrupting the PM's internal state and triggering a fault on the next power transition.
 
-### 2. Filter Device Stack Attachment
+**Fix:** Added an explicit check for `IRP_MJ_POWER` in the filter's pass-through handler. Power IRPs are preceded by `PoStartNextPowerIrp` and forwarded via `PoCallDriver`. All other IRPs continue through `IoCallDriver`.
 
-Instead of hooking disk.sys's dispatch table, the driver walks the disk driver's device object list and attaches a filter device on top of each disk:
-
-```cpp
-static void AttachAllDiskFilters()
-{
-    UNICODE_STRING diskDrvName;
-    RtlInitUnicodeString(&diskDrvName, L"\\Driver\\disk");
-    PDRIVER_OBJECT diskDrv = nullptr;
-
-    // Get disk.sys driver object by name — no file object needed
-    ObReferenceObjectByName(&diskDrvName, OBJ_CASE_INSENSITIVE, nullptr, 0,
-        *IoDriverObjectType, KernelMode, nullptr, (PVOID*)&diskDrv);
-
-    PDEVICE_OBJECT dev = diskDrv->DeviceObject;
-    ObDereferenceObject(diskDrv);
-
-    // Walk device list and attach filters
-    while (dev && g_disk_filter_count < 8) {
-        if (dev->DeviceType == FILE_DEVICE_DISK) {
-            PDEVICE_OBJECT filterDev = nullptr;
-            IoCreateDevice(g_this_drv, sizeof(DiskFilterExt), nullptr,
-                FILE_DEVICE_DISK, 0, FALSE, &filterDev);
-
-            PDEVICE_OBJECT lower = IoAttachDeviceToDeviceStack(filterDev, dev);
-            // filterDev now sits above dev — all IRPs go through filterDev first
-        }
-        dev = dev->NextDevice;
-    }
-}
-```
-
-### 3. IRP Interception — Disk Serial Patch
-
-When a process queries a disk's serial number, Windows sends an `IRP_MJ_DEVICE_CONTROL` with IOCTL `IOCTL_STORAGE_QUERY_PROPERTY`. The filter intercepts the IRP completion and patches the serial in the response buffer before it reaches usermode:
-
-```cpp
-static NTSTATUS DiskFilterCompletion(PDEVICE_OBJECT, PIRP Irp, PVOID Context)
-{
-    UCHAR diskIdx = (UCHAR)(ULONG_PTR)Context;
-    if (NT_SUCCESS(Irp->IoStatus.Status) && g_spoof_disk) {
-        PVOID buf = Irp->AssociatedIrp.SystemBuffer;
-        __try { PatchDiskPropertyBuffer(buf, Irp->IoStatus.Information, diskIdx); }
-        __except (EXCEPTION_EXECUTE_HANDLER) {}
-    }
-    if (Irp->PendingReturned) IoMarkIrpPending(Irp);
-    return STATUS_CONTINUE_COMPLETION;
-}
-```
-
-### 4. Volume Serial Patch — VPB Direct Write
-
-The C: drive volume serial (shown by `vol C:`) is stored in the Volume Parameter Block (VPB) in kernel memory. It is patched directly without any hook:
-
-```cpp
-static NTSTATUS PatchVpbSerial(ULONG new_serial)
-{
-    // Open \SystemRoot to get a file object for the C: volume
-    UNICODE_STRING path;
-    RtlInitUnicodeString(&path, L"\\SystemRoot");
-    // ...
-    ZwOpenFile(&h, FILE_READ_ATTRIBUTES | SYNCHRONIZE, &oa, &iosb, ...);
-    ObReferenceObjectByHandle(h, 0, *IoFileObjectType, KernelMode, (PVOID*)&fo, nullptr);
-    ZwClose(h);
-
-    // Patch the VPB serial directly
-    fo->Vpb->SerialNumber = new_serial;
-    ObDereferenceObject(fo);
-    return STATUS_SUCCESS;
-}
-```
-
-### 5. Power IRP Handling
-
-A subtle but critical requirement: Power IRPs (`IRP_MJ_POWER`) **must** use `PoCallDriver`, not `IoCallDriver`. Using `IoCallDriver` for Power IRPs causes an immediate kernel panic (BSOD 0x1E). The filter handles this:
-
-```cpp
-static NTSTATUS FilterPassThrough(PDEVICE_OBJECT DevObj, PIRP Irp)
-{
-    auto* ext = (DiskFilterExt*)DevObj->DeviceExtension;
-    PIO_STACK_LOCATION stack = IoGetCurrentIrpStackLocation(Irp);
-
-    if (stack->MajorFunction == IRP_MJ_POWER) {
-        PoStartNextPowerIrp(Irp);
-        IoSkipCurrentIrpStackLocation(Irp);
-        return PoCallDriver(ext->lowerDev, Irp);  // MUST be PoCallDriver
-    }
-    IoSkipCurrentIrpStackLocation(Irp);
-    return IoCallDriver(ext->lowerDev, Irp);
-}
-```
+**Lesson:** Power IRPs are not "just another IRP" — they have a parallel dispatch path with its own requirements that most driver documentation underemphasises.
 
 ---
 
-## Challenges & BSOD Analysis
+### BSOD `0x18 — REFERENCE_BY_POINTER` (first occurrence)
 
-One of the most valuable parts of this project was diagnosing and fixing kernel panics in an environment with no debugger attached (kdmapper-loaded drivers are invisible to WinDbg's normal module list).
+**Symptom:** Crash on driver load when attaching filter devices to disks. Stack trace pointed to object reference counting code.
 
-### BSOD 0x1E — KMODE_EXCEPTION_NOT_HANDLED
+**Root cause:** The original implementation used `IoGetDeviceObjectPointer` to obtain a device object for attachment. This API internally creates a file object and increments its reference count. The sequence of `ObDereferenceObject` on that file object relative to `IoAttachDeviceToDeviceStack` was incorrect — releasing the file object too early freed resources the attachment was still depending on.
 
-**Root cause:** Power IRPs were being forwarded with `IoCallDriver` instead of `PoCallDriver`. The Power Manager requires all power IRPs to pass through its own accounting path via `PoCallDriver`; bypassing it corrupts internal PM state.
+**Fix:** Replaced `IoGetDeviceObjectPointer` entirely with a direct walk of the driver object's device list. By resolving `\Driver\disk` via `ObReferenceObjectByName` and walking `DriverObject->DeviceObject->NextDevice`, device objects are accessed without creating any file object. No file object reference counting is involved — the entire class of error is eliminated.
 
-**Fix:** Added `IRP_MJ_POWER` check in the pass-through handler with `PoStartNextPowerIrp` + `PoCallDriver`.
-
-### BSOD 0x18 — REFERENCE_BY_POINTER (first occurrence)
-
-**Root cause:** `IoGetDeviceObjectPointer` creates a file object internally and increments its reference count. When `ObDereferenceObject` was called on that file object before attachment, the device was released too early. When called after, re-ordering with `ObReferenceObject` introduced a window where the deref raced with I/O completion.
-
-**Fix:** Replaced `IoGetDeviceObjectPointer` entirely. Instead, used `ObReferenceObjectByName(L"\\Driver\\disk")` to get the driver object, then walked `diskDrv->DeviceObject → NextDevice`. No file objects are created — no reference count issues.
-
-### BSOD 0x18 — REFERENCE_BY_POINTER (second occurrence)
-
-**Root cause:** A function that scanned kernel pool memory for SMBIOS data (`FindAndPatchSmbiosBuffer`) was generating false positives. It identified non-SMBIOS memory regions as SMBIOS structures and wrote UUID data into them, corrupting kernel object headers. When those objects were subsequently dereferenced, the kernel detected the corrupted reference count.
-
-**Fix:** Disabled the in-memory SMBIOS scan entirely. SMBIOS UUID/serial values are stored in the driver for passive use, without attempting to patch kernel pool memory at runtime.
+**Lesson:** Some kernel APIs carry implicit side effects (reference counts, allocations) that are not obvious from their signature. When an API creates internal state, that state must be managed precisely — often it is safer to use a lower-level primitive that creates no state at all.
 
 ---
 
-## Project Structure
+### BSOD `0x18 — REFERENCE_BY_POINTER` (second occurrence)
 
-```
-eac-hwid-bypass-research/
-├── README.md               ← This document
-└── assets/
-    ├── loader_ui.png       ← Loader UI screenshot
-    ├── gameplay.png        ← In-game screenshot after bypass
-    └── architecture.png    ← Architecture diagram (optional)
-```
+**Symptom:** Crash after driver had been running successfully. Stack trace pointed to a different call site — object header validation during dereference.
 
-> Source code is maintained in a private repository. This repo documents the research, architecture, and technical findings.
+**Root cause:** A routine designed to locate and patch SMBIOS data in physical memory was scanning the kernel's non-paged pool, searching for the SMBIOS Type 1 structure signature. The scan produced false positives — regions of kernel pool that matched the byte pattern but were not SMBIOS structures. Writing 16 bytes of UUID data into those false-positive locations corrupted the headers of adjacent kernel objects. When those objects were later dereferenced, the kernel detected the corrupted reference count and crashed.
+
+**Fix:** The in-memory SMBIOS scan was disabled entirely. SMBIOS UUID and serial values are stored in driver memory and served to the loader on request, but no attempt is made to patch physical memory at runtime. The risk/reward ratio of pool scanning is poor — the detection surface is too broad and false positives cause silent corruption that manifests far from the write site.
+
+**Lesson:** Scanning kernel pool for patterns is inherently fragile. Kernel memory is not structured for external inspection — alignment, tagging, and layout are implementation details that can and do vary. Any technique that relies on recognising kernel data structures by content rather than by pointer is likely to fail unpredictably.
 
 ---
 
-## Tools & Technologies
+## Skills Demonstrated
 
-| Category | Technology |
+| Skill | Evidence |
 |---|---|
-| Language | C++ (kernel & usermode) |
-| Kernel API | Windows Driver Kit (WDK) 10.0.26100.0 |
-| Build System | CMake + MSBuild (VS 2022 BuildTools) |
-| UI Framework | Dear ImGui + DirectX 11 |
-| Driver Loader | kdmapper (DSE bypass via vulnerable driver) |
-| Target | Windows 11 x64, EasyAntiCheat |
+| Windows kernel driver development | Full driver from scratch: DriverEntry, device creation, IRP dispatch, unload |
+| Windows I/O subsystem internals | IRP lifecycle, stack locations, completion routines, filter driver model |
+| Kernel object management | Reference counting, `ObReferenceObjectByName`, VPB access, driver object enumeration |
+| DKOM (Direct Kernel Object Manipulation) | Direct write to VPB SerialNumber without hooks or IRPs |
+| DSE bypass | Manual driver mapping via vulnerable driver exploitation |
+| Kernel debugging without a debugger | BSOD root-cause analysis via crash dumps and systematic elimination |
+| Reverse engineering | Analysing EAC's detection logic to identify the exact attack surface |
+| Anti-cheat internals | Understanding how EAC fingerprints hardware and enforces bans |
+| C++ systems programming | Kernel-mode C++ without CRT, STL, or exceptions |
 
 ---
 
-## Key Concepts Covered
+## Tools & Environment
 
-- **Windows I/O subsystem** — IRP lifecycle, device stacks, completion routines
-- **Kernel driver development** — DriverEntry, DRIVER_OBJECT, DEVICE_OBJECT, DeviceExtension
-- **Filter drivers** — IoAttachDeviceToDeviceStack, pass-through IRP handling
-- **DKOM (Direct Kernel Object Manipulation)** — patching VPB, walking object lists
-- **DSE bypass** — understanding Driver Signature Enforcement and manual mapping
-- **Kernel debugging** — BSOD root-cause analysis without a live kernel debugger
-- **Anti-cheat reverse engineering** — understanding EAC's dispatch table scanning approach
+| | |
+|---|---|
+| Language | C++ (kernel-mode and usermode) |
+| Kernel toolkit | Windows Driver Kit 10.0.26100.0 |
+| Build system | CMake + MSBuild (VS 2022 BuildTools) |
+| UI | Dear ImGui + DirectX 11 |
+| Driver loader | kdmapper |
+| OS target | Windows 11 x64 |
+| Anti-cheat target | EasyAntiCheat |
 
 ---
 
 ## References
 
-- [Windows Driver Kit Documentation](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/)
-- [IoAttachDeviceToDeviceStack](https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/wdm/nf-wdm-ioattachdevicetodevicestack)
+- [Windows Driver Kit — Microsoft Docs](https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/)
+- [Filter Driver Development Guide — Microsoft Docs](https://learn.microsoft.com/en-us/windows-hardware/drivers/ifs/)
 - [kdmapper — TheCruZ](https://github.com/TheCruZ/kdmapper)
-- [Windows Internals, 7th Edition — Russinovich, Solomon, Ionescu]
+- *Windows Internals, 7th Edition* — Russinovich, Solomon, Ionescu
+- *Rootkits: Subverting the Windows Kernel* — Hoglund, Butler
 
 ---
 
-*Security research project. For educational purposes.*
+> Source code available upon request for verified security professionals and academic contexts.
+
+*Security research project — educational purposes.*
