@@ -1,9 +1,0 @@
-Coloca aqui os teus screenshots com estes nomes exactos:
-
-  loader_ui.png   → print do loader com os valores spoofed (verde)
-  gameplay.png    → print do jogo a correr depois do spoof
-
-Depois faz:
-  git add assets/
-  git commit -m "Add screenshots"
-  git push
